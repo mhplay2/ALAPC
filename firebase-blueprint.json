@@ -1,0 +1,201 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated sender user profile containing their private email and current active shareToken.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the user."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 254,
+          "description": "User email address from Google Auth."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "User display name."
+        },
+        "photoURL": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1024,
+          "description": "Profile avatar URL."
+        },
+        "shareToken": {
+          "type": "string",
+          "minLength": 19,
+          "maxLength": 19,
+          "pattern": "^[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}$",
+          "description": "Active 16-character grouped share token used for the PC receiver URL."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["uid", "email", "displayName", "photoURL", "shareToken", "createdAt", "updatedAt"]
+    },
+    "ShareChannel": {
+      "title": "ShareChannel",
+      "description": "Token-indexed share channel linking a secret 16-character token to an owner UID without exposing PII.",
+      "type": "object",
+      "properties": {
+        "token": {
+          "type": "string",
+          "minLength": 19,
+          "maxLength": 19,
+          "pattern": "^[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}$",
+          "description": "The 16-character grouped share token."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the channel owner."
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether this share token is currently active. Set to false when regenerated."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["token", "ownerId", "active", "createdAt", "updatedAt"]
+    },
+    "DropItem": {
+      "title": "DropItem",
+      "description": "An individual file, image, link, or text note sent from phone to PC.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the item owner."
+        },
+        "shareToken": {
+          "type": "string",
+          "minLength": 19,
+          "maxLength": 19,
+          "pattern": "^[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}$",
+          "description": "Parent ShareChannel token."
+        },
+        "type": {
+          "type": "string",
+          "enum": ["text", "link", "image", "file"],
+          "description": "Payload classification."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Short display title or file name."
+        },
+        "content": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 50000,
+          "description": "Text body, URL string, or optional caption."
+        },
+        "fileUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2048,
+          "description": "Firebase Storage download URL for images and files."
+        },
+        "storagePath": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 512,
+          "description": "Firebase Storage object path for cleanup on delete."
+        },
+        "fileName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 255,
+          "description": "Original file name."
+        },
+        "mimeType": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128,
+          "description": "MIME type of uploaded file or text/plain."
+        },
+        "fileSize": {
+          "type": "integer",
+          "description": "Byte size of file (0 for text/link, max 104857600 bytes)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "shareToken",
+        "type",
+        "title",
+        "content",
+        "fileUrl",
+        "storagePath",
+        "fileName",
+        "mimeType",
+        "fileSize",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "Private user profile storing email and current active shareToken. Readable/writable only by the owning authenticated user."
+    },
+    "/shares/{shareToken}": {
+      "schema": {
+        "$ref": "#/entities/ShareChannel"
+      },
+      "description": "Share channel keyed by exact 16-char grouped token. Readable via get by anyone with the exact token; writable only by owner."
+    },
+    "/shares/{shareToken}/items/{itemId}": {
+      "schema": {
+        "$ref": "#/entities/DropItem"
+      },
+      "description": "Dropped items under an active shareToken. Readable by anyone with the exact active shareToken; writable/deletable only by the channel owner."
+    }
+  }
+}

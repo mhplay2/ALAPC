@@ -1,0 +1,6 @@
+{
+  "name": "QuickDrop",
+  "description": "Envía archivos, fotos, capturas, enlaces y textos desde tu teléfono a tu PC en tiempo real sin iniciar sesión en la computadora.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
