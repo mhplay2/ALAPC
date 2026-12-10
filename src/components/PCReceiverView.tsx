@@ -232,9 +232,14 @@ export const PCReceiverView: React.FC<PCReceiverViewProps> = ({
             <button
               type="button"
               onClick={onGoHome}
-              className="min-h-[40px] inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="min-h-[40px] inline-flex items-center gap-2 text-sm font-medium text-slate-600 hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <ArrowLeft className="w-4 h-4" />
+              <img
+                src="/assets/aistudio/logo_c4cc5883.png"
+                alt="Logo MH SERVHM APP"
+                className="w-8 h-8 rounded-lg object-cover bg-black shrink-0 ring-1 ring-slate-900/10"
+              />
               <span className="font-display font-bold text-slate-900 text-base">A LA PC</span>
             </button>
             <span className="hidden sm:inline text-slate-300">/</span>

@@ -208,7 +208,12 @@ export const PhoneSenderPanel: React.FC<PhoneSenderPanelProps> = ({
     <div className="min-h-screen bg-slate-50 flex flex-col" onPaste={handlePaste}>
       <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur-xs">
         <div className="max-w-5xl mx-auto px-4 sm:px-8 h-14 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-4 min-w-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <img
+              src="/assets/aistudio/logo_c4cc5883.png"
+              alt="Logo MH SERVHM APP"
+              className="w-8 h-8 rounded-lg object-cover bg-black shrink-0 ring-1 ring-slate-900/10"
+            />
             <span className="font-display text-base sm:text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
               A LA PC
             </span>

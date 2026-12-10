@@ -43,9 +43,14 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         <div className="max-w-6xl mx-auto px-5 sm:px-8 h-16 flex items-center justify-between gap-8">
           <a
             href="/"
-            className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-2.5 font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
           >
-            A LA PC
+            <img
+              src="/assets/aistudio/logo_c4cc5883.png"
+              alt="Logo MH SERVHM APP"
+              className="w-9 h-9 rounded-xl object-cover bg-black shrink-0 ring-1 ring-slate-900/10"
+            />
+            <span>A LA PC</span>
           </a>
 
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
