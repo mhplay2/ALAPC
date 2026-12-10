@@ -101,6 +101,12 @@ create policy "items_owner_delete"
   on public.drop_items for delete
   using (auth.uid() = owner_id);
 
+-- Permisos de tabla para el rol authenticated (necesario en proyectos nuevos de Supabase)
+grant usage on schema public to anon, authenticated;
+grant select, insert, update on table public.profiles to authenticated;
+grant select, insert, update, delete on table public.share_channels to authenticated;
+grant select, insert, delete on table public.drop_items to authenticated;
+
 -- 5. RPC segura para la vista de PC (/v/:token) sin login ni enumeración de tablas
 create or replace function public.get_public_channel(p_token text)
 returns jsonb

@@ -15,6 +15,8 @@ import {
   ShieldAlert,
   Trash2,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import {
   deleteDropItem,
@@ -45,7 +47,10 @@ export const PCReceiverView: React.FC<PCReceiverViewProps> = ({
   const [items, setItems] = useState<DropItem[]>([]);
   const [filter, setFilter] = useState<FilterType>('all');
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copiedImageId, setCopiedImageId] = useState<string | null>(null);
   const [lightboxItem, setLightboxItem] = useState<DropItem | null>(null);
+  const [lightboxZoom, setLightboxZoom] = useState(false);
+  const [textModalItem, setTextModalItem] = useState<DropItem | null>(null);
   const [authPromptForDelete, setAuthPromptForDelete] = useState<DropItem | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
@@ -99,6 +104,19 @@ export const PCReceiverView: React.FC<PCReceiverViewProps> = ({
     };
   }, [loadChannel, token]);
 
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setLightboxItem(null);
+        setLightboxZoom(false);
+        setTextModalItem(null);
+        setAuthPromptForDelete(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, []);
+
   const filteredItems = useMemo(() => {
     if (filter === 'all') return items;
     if (filter === 'image') return items.filter((i) => i.type === 'image');
@@ -107,14 +125,61 @@ export const PCReceiverView: React.FC<PCReceiverViewProps> = ({
   }, [filter, items]);
 
   const handleCopyText = async (item: DropItem) => {
+    const value = item.content || item.title || '';
+    let copied = false;
     try {
-      await navigator.clipboard.writeText(item.content);
+      await navigator.clipboard.writeText(value);
+      copied = true;
+    } catch {
+      try {
+        const textarea = document.createElement('textarea');
+        textarea.value = value;
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.focus();
+        textarea.select();
+        copied = document.execCommand('copy');
+        textarea.remove();
+      } catch {
+        copied = false;
+      }
+    }
+
+    if (copied) {
       setCopiedId(item.id);
       window.setTimeout(() => {
         setCopiedId((prev) => (prev === item.id ? null : prev));
       }, 2000);
+    }
+  };
+
+  const handleCopyImage = async (item: DropItem) => {
+    if (!item.file_url || typeof ClipboardItem === 'undefined') return;
+    try {
+      const response = await fetch(item.file_url);
+      const blob = await response.blob();
+      let pngBlob = blob;
+      if (blob.type !== 'image/png') {
+        const bitmap = await createImageBitmap(blob);
+        const canvas = document.createElement('canvas');
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(bitmap, 0, 0);
+          pngBlob = await new Promise<Blob>((resolve, reject) => {
+            canvas.toBlob((res) => (res ? resolve(res) : reject(new Error('toBlob failed'))), 'image/png');
+          });
+        }
+      }
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
+      setCopiedImageId(item.id);
+      window.setTimeout(() => {
+        setCopiedImageId((prev) => (prev === item.id ? null : prev));
+      }, 2000);
     } catch {
-      // Clipboard fallback ignored
+      // Browser does not allow clipboard image write
     }
   };
 
@@ -291,22 +356,34 @@ export const PCReceiverView: React.FC<PCReceiverViewProps> = ({
                   >
                     <div>
                       {item.type === 'image' && item.file_url && (
-                        <div className="relative aspect-[4/3] bg-slate-100 group overflow-hidden">
+                        <div
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => {
+                            setLightboxZoom(false);
+                            setLightboxItem(item);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              setLightboxZoom(false);
+                              setLightboxItem(item);
+                            }
+                          }}
+                          className="relative aspect-[4/3] bg-slate-100 group overflow-hidden cursor-zoom-in"
+                          aria-label={`Ver imagen completa: ${item.title}`}
+                        >
                           <img
                             src={item.file_url}
                             alt={item.title}
                             loading="lazy"
                             referrerPolicy="no-referrer"
-                            className="w-full h-full object-cover"
+                            className="w-full h-full object-contain"
                           />
-                          <button
-                            type="button"
-                            onClick={() => setLightboxItem(item)}
-                            className="absolute bottom-3 right-3 min-h-[36px] min-w-[36px] rounded-lg bg-slate-900/80 text-white flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
-                            aria-label="Ampliar imagen"
-                          >
-                            <Maximize2 className="w-4 h-4" />
-                          </button>
+                          <span className="absolute bottom-3 right-3 min-h-[34px] px-2.5 rounded-lg bg-slate-900/80 text-white text-xs font-medium inline-flex items-center gap-1.5 shadow-xs group-hover:bg-slate-900 transition-colors">
+                            <Maximize2 className="w-3.5 h-3.5" />
+                            <span>Ver completa</span>
+                          </span>
                         </div>
                       )}
 
@@ -339,19 +416,28 @@ export const PCReceiverView: React.FC<PCReceiverViewProps> = ({
                         </p>
 
                         {(item.type === 'text' || item.type === 'link') && (
-                          <div className="rounded-xl bg-slate-50 border border-slate-100 p-3 max-h-40 overflow-y-auto">
+                          <div className="relative rounded-xl bg-slate-50 border border-slate-100 p-3 max-h-44 overflow-y-auto group">
                             <p
-                              className={`text-sm text-slate-800 break-words whitespace-pre-wrap ${
+                              className={`text-sm text-slate-800 break-words whitespace-pre-wrap select-text pr-8 ${
                                 item.type === 'link' ? 'font-mono text-xs text-sky-700' : ''
                               }`}
                             >
                               {item.content}
                             </p>
+                            <button
+                              type="button"
+                              onClick={() => setTextModalItem(item)}
+                              className="absolute top-2 right-2 min-h-[28px] min-w-[28px] rounded-md bg-white/90 border border-slate-200 text-slate-500 hover:text-slate-900 flex items-center justify-center cursor-pointer"
+                              aria-label="Ver texto completo"
+                              title="Ver completo"
+                            >
+                              <Maximize2 className="w-3.5 h-3.5" />
+                            </button>
                           </div>
                         )}
 
                         {(item.type === 'image' || item.type === 'file') && item.content && (
-                          <p className="text-xs text-slate-600 break-words">
+                          <p className="text-xs text-slate-600 break-words select-text">
                             {item.content}
                           </p>
                         )}
@@ -359,7 +445,7 @@ export const PCReceiverView: React.FC<PCReceiverViewProps> = ({
                     </div>
 
                     <div className="px-5 py-3.5 border-t border-slate-100 flex items-center justify-between gap-2 bg-slate-50/40">
-                      <div className="flex items-center gap-2 min-w-0">
+                      <div className="flex items-center gap-2 min-w-0 flex-wrap">
                         {(item.type === 'text' || item.type === 'link') && (
                           <button
                             type="button"
@@ -374,7 +460,7 @@ export const PCReceiverView: React.FC<PCReceiverViewProps> = ({
                             ) : (
                               <>
                                 <Copy className="w-3.5 h-3.5" />
-                                <span>Copiar al portapapeles</span>
+                                <span>{item.type === 'link' ? 'Copiar enlace' : 'Copiar texto'}</span>
                               </>
                             )}
                           </button>
@@ -390,6 +476,20 @@ export const PCReceiverView: React.FC<PCReceiverViewProps> = ({
                             <ExternalLink className="w-3.5 h-3.5" />
                             <span>Abrir</span>
                           </a>
+                        )}
+
+                        {item.type === 'image' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setLightboxZoom(false);
+                              setLightboxItem(item);
+                            }}
+                            className="min-h-[38px] inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                            <Maximize2 className="w-3.5 h-3.5" />
+                            <span>Ver completa</span>
+                          </button>
                         )}
 
                         {(item.type === 'image' || item.type === 'file') && (
@@ -425,40 +525,167 @@ export const PCReceiverView: React.FC<PCReceiverViewProps> = ({
 
       {lightboxItem && lightboxItem.file_url && (
         <div
-          className="fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-xs flex items-center justify-center p-4"
-          onClick={() => setLightboxItem(null)}
+          className="fixed inset-0 z-50 bg-slate-950/92 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => {
+            setLightboxItem(null);
+            setLightboxZoom(false);
+          }}
         >
           <div
-            className="relative max-w-5xl w-full flex flex-col items-center gap-4"
+            className="relative max-w-6xl w-full max-h-[92vh] flex flex-col items-center gap-3"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="w-full flex items-center justify-between text-white">
-              <span className="text-sm font-medium truncate">{lightboxItem.title}</span>
-              <div className="flex items-center gap-2">
+            <div className="w-full flex flex-wrap items-center justify-between gap-2 text-white">
+              <span className="text-sm font-medium truncate max-w-md">{lightboxItem.title}</span>
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => setLightboxZoom((z) => !z)}
+                  className="min-h-[38px] inline-flex items-center gap-1.5 rounded-lg bg-white/10 hover:bg-white/20 px-3 py-1.5 text-xs font-medium text-white cursor-pointer"
+                >
+                  {lightboxZoom ? (
+                    <>
+                      <ZoomOut className="w-4 h-4" />
+                      <span>Ajustar</span>
+                    </>
+                  ) : (
+                    <>
+                      <ZoomIn className="w-4 h-4" />
+                      <span>Tamaño real</span>
+                    </>
+                  )}
+                </button>
+                {typeof ClipboardItem !== 'undefined' && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyImage(lightboxItem)}
+                    className="min-h-[38px] inline-flex items-center gap-1.5 rounded-lg bg-white/10 hover:bg-white/20 px-3 py-1.5 text-xs font-medium text-white cursor-pointer"
+                  >
+                    {copiedImageId === lightboxItem.id ? (
+                      <>
+                        <Check className="w-4 h-4 text-emerald-400" />
+                        <span>Imagen copiada</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-4 h-4" />
+                        <span>Copiar imagen</span>
+                      </>
+                    )}
+                  </button>
+                )}
+                <a
+                  href={lightboxItem.file_url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="min-h-[38px] inline-flex items-center gap-1.5 rounded-lg bg-white/10 hover:bg-white/20 px-3 py-1.5 text-xs font-medium text-white"
+                >
+                  <ExternalLink className="w-4 h-4" />
+                  <span>Abrir</span>
+                </a>
                 <button
                   type="button"
                   onClick={() => handleDownload(lightboxItem)}
-                  className="min-h-[40px] inline-flex items-center gap-2 rounded-lg bg-white/10 hover:bg-white/20 px-3.5 py-2 text-xs font-medium text-white cursor-pointer"
+                  className="min-h-[38px] inline-flex items-center gap-1.5 rounded-lg bg-white/15 hover:bg-white/25 px-3 py-1.5 text-xs font-medium text-white cursor-pointer"
                 >
                   <Download className="w-4 h-4" />
                   <span>Descargar</span>
                 </button>
                 <button
                   type="button"
-                  onClick={() => setLightboxItem(null)}
-                  className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg bg-white/10 hover:bg-white/20 text-white cursor-pointer"
+                  onClick={() => {
+                    setLightboxItem(null);
+                    setLightboxZoom(false);
+                  }}
+                  className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg bg-white/10 hover:bg-white/20 text-white cursor-pointer"
                   aria-label="Cerrar vista previa"
                 >
                   <X className="w-5 h-5" />
                 </button>
               </div>
             </div>
-            <img
-              src={lightboxItem.file_url}
-              alt={lightboxItem.title}
-              referrerPolicy="no-referrer"
-              className="max-h-[82vh] w-auto rounded-xl object-contain"
-            />
+            <div
+              className={`w-full flex justify-center ${
+                lightboxZoom ? 'overflow-auto max-h-[82vh] rounded-xl bg-black/40 p-2' : ''
+              }`}
+            >
+              <img
+                src={lightboxItem.file_url}
+                alt={lightboxItem.title}
+                referrerPolicy="no-referrer"
+                onClick={() => setLightboxZoom((z) => !z)}
+                className={
+                  lightboxZoom
+                    ? 'max-w-none w-auto h-auto rounded-lg cursor-zoom-out'
+                    : 'max-h-[82vh] w-auto max-w-full rounded-xl object-contain cursor-zoom-in'
+                }
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {textModalItem && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setTextModalItem(null)}
+        >
+          <div
+            className="w-full max-w-2xl max-h-[86vh] rounded-2xl bg-white border border-slate-200 shadow-xl flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between gap-4">
+              <h3 className="font-display text-base font-semibold text-slate-900 truncate">
+                {textModalItem.title}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setTextModalItem(null)}
+                className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
+                aria-label="Cerrar"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-6 overflow-y-auto flex-1 bg-slate-50/50">
+              <p
+                className={`text-sm text-slate-800 whitespace-pre-wrap break-words select-text leading-relaxed ${
+                  textModalItem.type === 'link' ? 'font-mono text-sky-700' : ''
+                }`}
+              >
+                {textModalItem.content}
+              </p>
+            </div>
+            <div className="px-6 py-4 border-t border-slate-100 bg-white flex items-center justify-end gap-2.5">
+              {textModalItem.type === 'link' && (
+                <a
+                  href={textModalItem.content}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  <ExternalLink className="w-4 h-4" />
+                  <span>Abrir enlace</span>
+                </a>
+              )}
+              <button
+                type="button"
+                onClick={() => void handleCopyText(textModalItem)}
+                className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 cursor-pointer"
+              >
+                {copiedId === textModalItem.id ? (
+                  <>
+                    <Check className="w-4 h-4 text-emerald-400" />
+                    <span>Copiado</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-4 h-4" />
+                    <span>{textModalItem.type === 'link' ? 'Copiar enlace' : 'Copiar texto'}</span>
+                  </>
+                )}
+              </button>
+            </div>
           </div>
         </div>
       )}
