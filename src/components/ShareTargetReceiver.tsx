@@ -1,8 +1,16 @@
 import React, { useEffect, useRef, useState } from 'react';
-import type { User } from 'firebase/auth';
-import { CheckCircle2, FileText, Image as ImageIcon, Link2, Loader2, AlertCircle, ArrowRight } from 'lucide-react';
-import { deletePendingShare, type PendingSharePayload } from '../lib/shareDB';
+import type { User } from '@supabase/supabase-js';
+import {
+  AlertCircle,
+  ArrowRight,
+  CheckCircle2,
+  FileText,
+  Image as ImageIcon,
+  Link2,
+  Loader2,
+} from 'lucide-react';
 import { formatBytes, sendTextOrLinkDrop, uploadFileDrop } from '../lib/drops';
+import { deletePendingShare, type PendingSharePayload } from '../lib/shareDB';
 
 interface ShareTargetReceiverProps {
   user: User;

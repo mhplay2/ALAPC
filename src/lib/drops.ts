@@ -1,55 +1,44 @@
-import type { User } from 'firebase/auth';
-import {
-  collection,
-  deleteDoc,
-  doc,
-  getDoc,
-  serverTimestamp,
-  Timestamp,
-  writeBatch,
-  setDoc,
-} from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import type { User } from '@supabase/supabase-js';
+import { getSupabaseClient } from './supabase';
 
 export const TOKEN_REGEX = /^[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}$/;
 export const MAX_TITLE_LENGTH = 200;
 export const MAX_CONTENT_LENGTH = 50000;
-export const MAX_FILE_SIZE = 104857600; // 100 MB
+export const MAX_FILE_SIZE = 26214400; // 25 MB max (protege cuota gratuita de 1 GB y 5 GB egress)
+export const STORAGE_BUCKET = 'drop-files';
 
 export type DropType = 'text' | 'link' | 'image' | 'file';
 
 export interface UserProfile {
-  uid: string;
+  id: string;
   email: string;
-  displayName: string;
-  photoURL: string;
-  shareToken: string;
-  createdAt?: Timestamp;
-  updatedAt?: Timestamp;
-}
-
-export interface ShareChannel {
-  token: string;
-  ownerId: string;
-  active: boolean;
-  createdAt?: Timestamp;
-  updatedAt?: Timestamp;
+  display_name: string;
+  avatar_url: string;
+  share_token: string;
+  created_at?: string;
+  updated_at?: string;
 }
 
 export interface DropItem {
   id: string;
-  ownerId: string;
-  shareToken: string;
+  owner_id: string;
+  share_token: string;
   type: DropType;
   title: string;
   content: string;
-  fileUrl: string;
-  storagePath: string;
-  fileName: string;
-  mimeType: string;
-  fileSize: number;
-  createdAt?: Timestamp;
-  updatedAt?: Timestamp;
+  file_url: string;
+  storage_path: string;
+  file_name: string;
+  mime_type: string;
+  file_size: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PublicChannelResponse {
+  active: boolean;
+  owner_id: string | null;
+  items: DropItem[];
 }
 
 export function generateShareToken(): string {
@@ -86,108 +75,180 @@ export function isLikelyUrl(value: string): boolean {
   }
 }
 
-export async function ensureUserProfile(user: User): Promise<UserProfile> {
-  const userPath = `users/${user.uid}`;
-  const userRef = doc(db, 'users', user.uid);
-
-  let existingSnap;
+export async function notifyChannelSync(shareToken: string): Promise<void> {
+  const sb = getSupabaseClient();
+  const channel = sb.channel(`room:${shareToken}`);
   try {
-    existingSnap = await getDoc(userRef);
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, userPath);
+    await new Promise<void>((resolve) => {
+      const timeout = window.setTimeout(() => resolve(), 1200);
+      channel.subscribe((status) => {
+        if (status === 'SUBSCRIBED') {
+          window.clearTimeout(timeout);
+          void channel
+            .send({
+              type: 'broadcast',
+              event: 'sync',
+              payload: { ts: Date.now() },
+            })
+            .finally(() => resolve());
+        }
+      });
+    });
+  } finally {
+    await sb.removeChannel(channel);
+  }
+}
+
+export async function ensureUserProfile(user: User): Promise<UserProfile> {
+  const sb = getSupabaseClient();
+
+  const { data: existing, error: fetchError } = await sb
+    .from('profiles')
+    .select('*')
+    .eq('id', user.id)
+    .maybeSingle();
+
+  if (fetchError) {
+    throw new Error(`No se pudo leer tu perfil: ${fetchError.message}`);
   }
 
-  if (existingSnap.exists()) {
-    const data = existingSnap.data() as UserProfile;
-    const shareRef = doc(db, 'shares', data.shareToken);
-    try {
-      const shareSnap = await getDoc(shareRef);
-      if (!shareSnap.exists() || shareSnap.data()?.active !== true) {
-        await setDoc(shareRef, {
-          token: data.shareToken,
-          ownerId: user.uid,
-          active: true,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, `shares/${data.shareToken}`);
+  if (existing) {
+    const profile = existing as UserProfile;
+    const { data: channelRow } = await sb
+      .from('share_channels')
+      .select('token, active')
+      .eq('token', profile.share_token)
+      .maybeSingle();
+
+    if (!channelRow) {
+      await sb.from('share_channels').insert({
+        token: profile.share_token,
+        owner_id: user.id,
+        active: true,
+      });
+    } else if (!channelRow.active) {
+      await sb
+        .from('share_channels')
+        .update({ active: true, updated_at: new Date().toISOString() })
+        .eq('token', profile.share_token)
+        .eq('owner_id', user.id);
     }
-    return data;
+
+    return profile;
   }
 
   const shareToken = generateShareToken();
-  const profile: Record<string, unknown> = {
-    uid: user.uid,
-    email: (user.email || 'usuario@quickdrop.local').slice(0, 254),
-    displayName: (user.displayName || 'Usuario A LA PC').slice(0, 120),
-    photoURL: (user.photoURL || '').slice(0, 1024),
-    shareToken,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  };
+  const meta = user.user_metadata as { full_name?: string; avatar_url?: string } | undefined;
 
-  const batch = writeBatch(db);
-  batch.set(doc(db, 'shares', shareToken), {
+  const { error: channelErr } = await sb.from('share_channels').insert({
     token: shareToken,
-    ownerId: user.uid,
+    owner_id: user.id,
     active: true,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
   });
-  batch.set(userRef, profile);
-
-  try {
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, userPath);
+  if (channelErr) {
+    throw new Error(`No se pudo crear tu canal: ${channelErr.message}`);
   }
 
-  return {
-    uid: user.uid,
-    email: String(profile.email),
-    displayName: String(profile.displayName),
-    photoURL: String(profile.photoURL),
-    shareToken,
+  const newProfile = {
+    id: user.id,
+    email: (user.email || 'usuario@alapc.local').slice(0, 254),
+    display_name: (meta?.full_name || 'Usuario A LA PC').slice(0, 120),
+    avatar_url: (meta?.avatar_url || '').slice(0, 1024),
+    share_token: shareToken,
   };
+
+  const { data: inserted, error: profileErr } = await sb
+    .from('profiles')
+    .insert(newProfile)
+    .select('*')
+    .single();
+
+  if (profileErr) {
+    throw new Error(`No se pudo guardar tu perfil: ${profileErr.message}`);
+  }
+
+  return inserted as UserProfile;
 }
 
 export async function regenerateShareToken(
   user: User,
   oldToken: string
 ): Promise<string> {
+  const sb = getSupabaseClient();
   const newToken = generateShareToken();
-  const batch = writeBatch(db);
 
   if (isValidShareToken(oldToken)) {
-    const oldShareRef = doc(db, 'shares', oldToken);
-    batch.update(oldShareRef, {
-      active: false,
-      updatedAt: serverTimestamp(),
-    });
+    await sb
+      .from('share_channels')
+      .update({ active: false, updated_at: new Date().toISOString() })
+      .eq('token', oldToken)
+      .eq('owner_id', user.id);
   }
 
-  batch.set(doc(db, 'shares', newToken), {
+  const { error: insertErr } = await sb.from('share_channels').insert({
     token: newToken,
-    ownerId: user.uid,
+    owner_id: user.id,
     active: true,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
   });
+  if (insertErr) {
+    throw new Error(`No se pudo generar el nuevo canal: ${insertErr.message}`);
+  }
 
-  batch.update(doc(db, 'users', user.uid), {
-    shareToken: newToken,
-    updatedAt: serverTimestamp(),
-  });
+  const { error: updateErr } = await sb
+    .from('profiles')
+    .update({ share_token: newToken, updated_at: new Date().toISOString() })
+    .eq('id', user.id);
+  if (updateErr) {
+    throw new Error(`No se pudo actualizar tu enlace: ${updateErr.message}`);
+  }
 
-  try {
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `users/${user.uid}`);
+  if (isValidShareToken(oldToken)) {
+    void notifyChannelSync(oldToken);
   }
 
   return newToken;
+}
+
+export async function fetchOwnerItems(
+  userId: string,
+  shareToken: string
+): Promise<DropItem[]> {
+  const sb = getSupabaseClient();
+  const { data, error } = await sb
+    .from('drop_items')
+    .select('*')
+    .eq('owner_id', userId)
+    .eq('share_token', shareToken)
+    .order('created_at', { ascending: false })
+    .limit(50);
+
+  if (error) {
+    throw new Error(`No se pudieron cargar los envíos: ${error.message}`);
+  }
+  return (data as DropItem[]) || [];
+}
+
+export async function fetchPublicChannel(
+  shareToken: string
+): Promise<PublicChannelResponse> {
+  const sb = getSupabaseClient();
+  const { data, error } = await sb.rpc('get_public_channel', {
+    p_token: shareToken,
+  });
+
+  if (error) {
+    throw new Error(`No se pudo leer la sala: ${error.message}`);
+  }
+
+  const parsed = data as PublicChannelResponse | null;
+  if (!parsed) {
+    return { active: false, owner_id: null, items: [] };
+  }
+  return {
+    active: Boolean(parsed.active),
+    owner_id: parsed.owner_id || null,
+    items: Array.isArray(parsed.items) ? parsed.items : [],
+  };
 }
 
 export async function sendTextOrLinkDrop(
@@ -196,6 +257,7 @@ export async function sendTextOrLinkDrop(
   rawText: string,
   explicitTitle?: string
 ): Promise<string> {
+  const sb = getSupabaseClient();
   const trimmed = rawText.trim().slice(0, MAX_CONTENT_LENGTH);
   if (!trimmed) {
     throw new Error('El texto o enlace no puede estar vacío.');
@@ -217,29 +279,30 @@ export async function sendTextOrLinkDrop(
   }
 
   const safeTitle = derivedTitle.slice(0, MAX_TITLE_LENGTH) || 'Elemento';
-  const itemRef = doc(collection(db, 'shares', shareToken, 'items'));
-  const path = `shares/${shareToken}/items/${itemRef.id}`;
 
-  try {
-    await setDoc(itemRef, {
-      ownerId: user.uid,
-      shareToken,
+  const { data, error } = await sb
+    .from('drop_items')
+    .insert({
+      owner_id: user.id,
+      share_token: shareToken,
       type: isUrl ? 'link' : 'text',
       title: safeTitle,
       content: trimmed,
-      fileUrl: '',
-      storagePath: '',
-      fileName: '',
-      mimeType: isUrl ? 'text/uri-list' : 'text/plain',
-      fileSize: 0,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
+      file_url: '',
+      storage_path: '',
+      file_name: '',
+      mime_type: isUrl ? 'text/uri-list' : 'text/plain',
+      file_size: 0,
+    })
+    .select('id')
+    .single();
+
+  if (error) {
+    throw new Error(`Error al enviar a Supabase: ${error.message}`);
   }
 
-  return itemRef.id;
+  void notifyChannelSync(shareToken);
+  return (data as { id: string }).id;
 }
 
 export async function uploadFileDrop(
@@ -251,110 +314,110 @@ export async function uploadFileDrop(
 ): Promise<string> {
   if (file.size > MAX_FILE_SIZE) {
     throw new Error(
-      `El archivo "${file.name}" supera el límite de ${formatBytes(MAX_FILE_SIZE)}.`
+      `El archivo "${file.name}" supera el límite de ${formatBytes(MAX_FILE_SIZE)} para proteger la cuota gratuita.`
     );
   }
 
-  const idToken = await user.getIdToken();
+  const sb = getSupabaseClient();
+  if (onProgress) onProgress(15);
 
-  const uploaded = await new Promise<{
-    fileUrl: string;
-    storagePath: string;
-    fileName: string;
-    mimeType: string;
-    fileSize: number;
-  }>((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/files/upload', true);
-    xhr.setRequestHeader('Authorization', `Bearer ${idToken}`);
-    xhr.setRequestHeader('X-Share-Token', shareToken);
+  const rawName = file.name || 'archivo';
+  const dotIdx = rawName.lastIndexOf('.');
+  const rawExt = dotIdx >= 0 ? rawName.slice(dotIdx) : '';
+  const safeExt = rawExt.replace(/[^a-zA-Z0-9.]/g, '').slice(0, 16);
+  const uniquePart =
+    typeof crypto !== 'undefined' && crypto.randomUUID
+      ? crypto.randomUUID().slice(0, 8)
+      : Math.random().toString(36).slice(2, 10);
+  const storedName = `${Date.now()}_${uniquePart}${safeExt}`;
+  const storagePath = `${user.id}/${shareToken}/${storedName}`;
 
-    xhr.upload.onprogress = (event) => {
-      if (onProgress && event.lengthComputable && event.total > 0) {
-        onProgress(Math.round((event.loaded / event.total) * 100));
-      }
-    };
-
-    xhr.onload = () => {
-      try {
-        const parsed = JSON.parse(xhr.responseText || '{}') as {
-          error?: string;
-          fileUrl?: string;
-          storagePath?: string;
-          fileName?: string;
-          mimeType?: string;
-          fileSize?: number;
-        };
-        if (xhr.status >= 200 && xhr.status < 300 && parsed.fileUrl && parsed.storagePath) {
-          resolve({
-            fileUrl: parsed.fileUrl,
-            storagePath: parsed.storagePath,
-            fileName: parsed.fileName || file.name || 'archivo',
-            mimeType: parsed.mimeType || file.type || 'application/octet-stream',
-            fileSize: parsed.fileSize ?? file.size,
-          });
-        } else {
-          reject(new Error(parsed.error || `Error al subir archivo (${xhr.status}).`));
-        }
-      } catch {
-        reject(new Error(`Error inesperado del servidor (${xhr.status}).`));
-      }
-    };
-
-    xhr.onerror = () => {
-      reject(new Error('No se pudo conectar con el servidor para subir el archivo.'));
-    };
-
-    const formData = new FormData();
-    formData.append('file', file, file.name || 'archivo');
-    xhr.send(formData);
-  });
-
-  const isImage = uploaded.mimeType.startsWith('image/');
-  const itemRef = doc(collection(db, 'shares', shareToken, 'items'));
-  const path = `shares/${shareToken}/items/${itemRef.id}`;
-
-  try {
-    await setDoc(itemRef, {
-      ownerId: user.uid,
-      shareToken,
-      type: isImage ? 'image' : 'file',
-      title: (uploaded.fileName || 'Archivo').slice(0, MAX_TITLE_LENGTH),
-      content: caption.trim().slice(0, MAX_CONTENT_LENGTH),
-      fileUrl: uploaded.fileUrl.slice(0, 2048),
-      storagePath: uploaded.storagePath.slice(0, 512),
-      fileName: uploaded.fileName.slice(0, 255),
-      mimeType: uploaded.mimeType.slice(0, 128),
-      fileSize: Math.max(0, Math.min(uploaded.fileSize, MAX_FILE_SIZE)),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
+  const { error: uploadErr } = await sb.storage
+    .from(STORAGE_BUCKET)
+    .upload(storagePath, file, {
+      contentType: file.type || 'application/octet-stream',
+      cacheControl: '3600',
+      upsert: false,
     });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
+
+  if (uploadErr) {
+    throw new Error(`Error al subir archivo a Supabase Storage: ${uploadErr.message}`);
   }
 
-  return itemRef.id;
+  if (onProgress) onProgress(85);
+
+  const { data: urlData } = sb.storage.from(STORAGE_BUCKET).getPublicUrl(storagePath);
+  const publicUrl = urlData.publicUrl;
+
+  const isImage = (file.type || '').startsWith('image/');
+  const { data, error: insertErr } = await sb
+    .from('drop_items')
+    .insert({
+      owner_id: user.id,
+      share_token: shareToken,
+      type: isImage ? 'image' : 'file',
+      title: rawName.slice(0, MAX_TITLE_LENGTH),
+      content: caption.trim().slice(0, MAX_CONTENT_LENGTH),
+      file_url: publicUrl.slice(0, 2048),
+      storage_path: storagePath.slice(0, 512),
+      file_name: rawName.slice(0, 255),
+      mime_type: (file.type || 'application/octet-stream').slice(0, 128),
+      file_size: Math.max(0, Math.min(file.size, MAX_FILE_SIZE)),
+    })
+    .select('id')
+    .single();
+
+  if (insertErr) {
+    // Rollback storage object on DB failure to avoid orphan storage usage
+    await sb.storage.from(STORAGE_BUCKET).remove([storagePath]);
+    throw new Error(`Error al registrar archivo: ${insertErr.message}`);
+  }
+
+  if (onProgress) onProgress(100);
+  void notifyChannelSync(shareToken);
+  return (data as { id: string }).id;
 }
 
 export async function deleteDropItem(shareToken: string, item: DropItem): Promise<void> {
-  const path = `shares/${shareToken}/items/${item.id}`;
-  try {
-    await deleteDoc(doc(db, 'shares', shareToken, 'items', item.id));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, path);
+  const sb = getSupabaseClient();
+  const { error } = await sb
+    .from('drop_items')
+    .delete()
+    .eq('id', item.id)
+    .eq('share_token', shareToken);
+
+  if (error) {
+    throw new Error(`No se pudo eliminar el elemento: ${error.message}`);
   }
 
-  if (item.storagePath && auth.currentUser) {
-    try {
-      const idToken = await auth.currentUser.getIdToken();
-      await fetch(`/api/files/${item.storagePath}`, {
-        method: 'DELETE',
-        headers: {
-          Authorization: `Bearer ${idToken}`,
-        },
-      });
-    } catch (err) {
-      console.warn('File cleanup warning:', err);
-    }
+  if (item.storage_path) {
+    await sb.storage.from(STORAGE_BUCKET).remove([item.storage_path]);
   }
+
+  void notifyChannelSync(shareToken);
+}
+
+export async function clearChannelDrops(
+  userId: string,
+  shareToken: string,
+  items: DropItem[]
+): Promise<void> {
+  const sb = getSupabaseClient();
+  const paths = items.map((i) => i.storage_path).filter(Boolean);
+
+  if (paths.length > 0) {
+    await sb.storage.from(STORAGE_BUCKET).remove(paths);
+  }
+
+  const { error } = await sb
+    .from('drop_items')
+    .delete()
+    .eq('owner_id', userId)
+    .eq('share_token', shareToken);
+
+  if (error) {
+    throw new Error(`No se pudo vaciar la bandeja: ${error.message}`);
+  }
+
+  void notifyChannelSync(shareToken);
 }

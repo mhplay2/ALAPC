@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { ArrowRight, Laptop, ShieldCheck, Smartphone, Share2 } from 'lucide-react';
+import { ArrowRight, Laptop, ShieldCheck, Smartphone, Share2, Info } from 'lucide-react';
 import { isValidShareToken } from '../lib/drops';
+import { isSupabaseConfigured } from '../lib/supabase';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface LoginScreenProps {
@@ -24,7 +25,6 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const handleTokenSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const cleaned = tokenInput.trim().toLowerCase();
-    // Allow pasting full URL or raw token
     const extracted = cleaned.includes('/v/')
       ? cleaned.split('/v/').pop()?.split(/[?#]/)[0] || ''
       : cleaned;
@@ -65,6 +65,20 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
       <main className="flex-1 max-w-6xl w-full mx-auto px-5 sm:px-8 py-10 sm:py-16 grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-start">
         <section className="lg:col-span-7 space-y-6">
+          {!isSupabaseConfigured && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 flex items-start gap-2.5">
+              <Info className="w-4 h-4 mt-0.5 shrink-0 text-amber-700" />
+              <div>
+                <p className="font-medium">Falta conectar tu proyecto de Supabase</p>
+                <p className="text-xs text-amber-800 mt-0.5">
+                  Configura <span className="font-mono">VITE_SUPABASE_URL</span> y{' '}
+                  <span className="font-mono">VITE_SUPABASE_ANON_KEY</span> en tus variables de entorno y ejecuta{' '}
+                  <span className="font-mono">supabase/schema.sql</span>.
+                </p>
+              </div>
+            </div>
+          )}
+
           {hasPendingShare && (
             <div className="rounded-xl border border-sky-200 bg-sky-50 px-4 py-3 text-sm text-sky-900">
               Tienes contenido compartido esperando. Inicia sesión con Google para enviarlo automáticamente a tu PC.
@@ -87,8 +101,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             <button
               type="button"
               onClick={() => void onGoogleLogin()}
-              disabled={authLoading}
-              className="min-h-[48px] inline-flex items-center justify-center gap-3 rounded-xl bg-slate-900 px-6 py-3 text-sm font-semibold text-white hover:bg-slate-800 active:scale-[0.99] transition-all disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+              disabled={authLoading || !isSupabaseConfigured}
+              className="min-h-[48px] inline-flex items-center justify-center gap-3 rounded-xl bg-slate-900 px-6 py-3 text-sm font-semibold text-white hover:bg-slate-800 active:scale-[0.99] transition-all disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <svg className="w-5 h-5 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
                 <path
@@ -134,7 +148,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                 <span>02. Comparte nativamente</span>
               </div>
               <p className="text-xs text-slate-600 leading-relaxed">
-                Usa el menú Compartir de Android/iOS desde cualquier galería, navegador o captura.
+                Usa el menú Compartir de Android desde cualquier galería, navegador o captura.
               </p>
             </div>
             <div className="space-y-1.5">
@@ -186,7 +200,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             )}
             <button
               type="submit"
-              className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-900 hover:bg-slate-50 transition-colors cursor-pointer"
+              disabled={!isSupabaseConfigured}
+              className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-900 hover:bg-slate-50 disabled:opacity-50 transition-colors cursor-pointer"
             >
               <span>Abrir vista de PC</span>
               <ArrowRight className="w-4 h-4" />

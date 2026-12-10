@@ -1,12 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
-import type { User } from 'firebase/auth';
-import {
-  collection,
-  limit,
-  onSnapshot,
-  query,
-  where,
-} from 'firebase/firestore';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { User } from '@supabase/supabase-js';
 import {
   Check,
   Copy,
@@ -24,15 +17,17 @@ import {
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import {
+  clearChannelDrops,
   deleteDropItem,
   type DropItem,
+  fetchOwnerItems,
   formatBytes,
   regenerateShareToken,
   sendTextOrLinkDrop,
   uploadFileDrop,
   type UserProfile,
 } from '../lib/drops';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { getSupabaseClient } from '../lib/supabase';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface PhoneSenderPanelProps {
@@ -59,41 +54,42 @@ export const PhoneSenderPanel: React.FC<PhoneSenderPanelProps> = ({
   const [showQR, setShowQR] = useState(false);
   const [confirmRegen, setConfirmRegen] = useState(false);
   const [regenerating, setRegenerating] = useState(false);
+  const [clearingAll, setClearingAll] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; msg: string } | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const shareUrl = `${window.location.origin}/v/${profile.shareToken}`;
+  const shareUrl = `${window.location.origin}/v/${profile.share_token}`;
+
+  const totalStorageUsed = useMemo(
+    () => items.reduce((acc, item) => acc + (item.file_size || 0), 0),
+    [items]
+  );
+
+  const reloadItems = useCallback(async () => {
+    try {
+      const list = await fetchOwnerItems(user.id, profile.share_token);
+      setItems(list);
+    } catch (err) {
+      console.error('Error loading owner items:', err);
+    }
+  }, [profile.share_token, user.id]);
 
   useEffect(() => {
-    const path = `shares/${profile.shareToken}/items`;
-    const q = query(
-      collection(db, 'shares', profile.shareToken, 'items'),
-      where('shareToken', '==', profile.shareToken),
-      limit(50)
-    );
+    void reloadItems();
 
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
-        const list: DropItem[] = snapshot.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<DropItem, 'id'>),
-        }));
-        list.sort((a, b) => {
-          const ta = a.createdAt?.toMillis?.() ?? Date.now();
-          const tb = b.createdAt?.toMillis?.() ?? Date.now();
-          return tb - ta;
-        });
-        setItems(list);
-      },
-      (error) => {
-        handleFirestoreError(error, OperationType.LIST, path);
-      }
-    );
+    const sb = getSupabaseClient();
+    const channel = sb
+      .channel(`room:${profile.share_token}`)
+      .on('broadcast', { event: 'sync' }, () => {
+        void reloadItems();
+      })
+      .subscribe();
 
-    return unsubscribe;
-  }, [profile.shareToken]);
+    return () => {
+      void sb.removeChannel(channel);
+    };
+  }, [profile.share_token, reloadItems]);
 
   const showToast = (type: 'ok' | 'err', msg: string) => {
     setFeedback({ type, msg });
@@ -115,7 +111,7 @@ export const PhoneSenderPanel: React.FC<PhoneSenderPanelProps> = ({
   const handleRegenerate = async () => {
     setRegenerating(true);
     try {
-      const nextToken = await regenerateShareToken(user, profile.shareToken);
+      const nextToken = await regenerateShareToken(user, profile.share_token);
       onTokenRegenerated(nextToken);
       setConfirmRegen(false);
       showToast('ok', 'Enlace regenerado. El anterior quedó invalidado.');
@@ -134,8 +130,9 @@ export const PhoneSenderPanel: React.FC<PhoneSenderPanelProps> = ({
     if (!textInput.trim() || sendingText) return;
     setSendingText(true);
     try {
-      await sendTextOrLinkDrop(user, profile.shareToken, textInput);
+      await sendTextOrLinkDrop(user, profile.share_token, textInput);
       setTextInput('');
+      await reloadItems();
       showToast('ok', 'Enviado a tu PC en tiempo real.');
     } catch (err) {
       showToast('err', err instanceof Error ? err.message : 'Error al enviar texto.');
@@ -153,9 +150,10 @@ export const PhoneSenderPanel: React.FC<PhoneSenderPanelProps> = ({
       setUploadingName(file.name || 'Archivo');
       setUploadProgress(0);
       try {
-        await uploadFileDrop(user, profile.shareToken, file, (pct) => {
+        await uploadFileDrop(user, profile.share_token, file, (pct) => {
           setUploadProgress(pct);
         });
+        await reloadItems();
         showToast('ok', `"${file.name}" enviado a tu PC.`);
       } catch (err) {
         console.error('Upload error:', err);
@@ -163,7 +161,7 @@ export const PhoneSenderPanel: React.FC<PhoneSenderPanelProps> = ({
           'err',
           err instanceof Error
             ? err.message
-            : 'No se pudo subir el archivo. Verifica Firebase Storage.'
+            : 'No se pudo subir el archivo. Verifica tu conexión.'
         );
       }
     }
@@ -184,10 +182,25 @@ export const PhoneSenderPanel: React.FC<PhoneSenderPanelProps> = ({
 
   const handleDeleteItem = async (item: DropItem) => {
     try {
-      await deleteDropItem(profile.shareToken, item);
+      await deleteDropItem(profile.share_token, item);
+      setItems((prev) => prev.filter((x) => x.id !== item.id));
       showToast('ok', 'Elemento eliminado.');
     } catch (err) {
       showToast('err', err instanceof Error ? err.message : 'No se pudo eliminar.');
+    }
+  };
+
+  const handleClearAll = async () => {
+    if (items.length === 0 || clearingAll) return;
+    setClearingAll(true);
+    try {
+      await clearChannelDrops(user.id, profile.share_token, items);
+      setItems([]);
+      showToast('ok', 'Bandeja vaciada y espacio liberado.');
+    } catch (err) {
+      showToast('err', err instanceof Error ? err.message : 'No se pudo vaciar.');
+    } finally {
+      setClearingAll(false);
     }
   };
 
@@ -260,7 +273,7 @@ export const PhoneSenderPanel: React.FC<PhoneSenderPanelProps> = ({
                   {shareUrl}
                 </p>
                 <p className="text-[11px] text-slate-500 font-mono tabular-nums">
-                  Token: {profile.shareToken}
+                  Token: {profile.share_token}
                 </p>
               </div>
 
@@ -304,7 +317,7 @@ export const PhoneSenderPanel: React.FC<PhoneSenderPanelProps> = ({
 
               <button
                 type="button"
-                onClick={() => onOpenPCView(profile.shareToken)}
+                onClick={() => onOpenPCView(profile.share_token)}
                 className="w-full min-h-[42px] inline-flex items-center justify-center gap-2 rounded-xl text-xs font-medium text-sky-700 bg-sky-50 hover:bg-sky-100 transition-colors cursor-pointer"
               >
                 <ExternalLink className="w-3.5 h-3.5" />
@@ -404,7 +417,7 @@ export const PhoneSenderPanel: React.FC<PhoneSenderPanelProps> = ({
                       <span>Subir fotos, capturas o archivos</span>
                     </button>
                     <p className="text-xs text-slate-500">
-                      Arrastra aquí o pega capturas con Ctrl+V · Máximo 100 MB por archivo
+                      Arrastra aquí o pega capturas con Ctrl+V · Máximo 25 MB por archivo
                     </p>
                   </div>
                 )}
@@ -413,12 +426,26 @@ export const PhoneSenderPanel: React.FC<PhoneSenderPanelProps> = ({
 
             <div className="rounded-2xl bg-white border border-slate-200 overflow-hidden">
               <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between gap-4">
-                <h2 className="font-display text-sm font-semibold text-slate-900">
-                  Enviados en este enlace
-                </h2>
-                <span className="text-xs text-slate-500 tabular-nums">
-                  {items.length} {items.length === 1 ? 'elemento' : 'elementos'}
-                </span>
+                <div>
+                  <h2 className="font-display text-sm font-semibold text-slate-900">
+                    Enviados en este enlace
+                  </h2>
+                  <p className="text-xs text-slate-500 tabular-nums mt-0.5">
+                    {items.length} {items.length === 1 ? 'elemento' : 'elementos'} · {formatBytes(totalStorageUsed)} en uso
+                  </p>
+                </div>
+
+                {items.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void handleClearAll()}
+                    disabled={clearingAll}
+                    className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-red-600 hover:border-red-200 hover:bg-red-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>{clearingAll ? 'Vaciando…' : 'Vaciar todo'}</span>
+                  </button>
+                )}
               </div>
 
               {items.length === 0 ? (
@@ -434,10 +461,11 @@ export const PhoneSenderPanel: React.FC<PhoneSenderPanelProps> = ({
                     >
                       <div className="flex items-center gap-3 min-w-0">
                         <div className="w-9 h-9 rounded-lg bg-slate-100 flex items-center justify-center text-slate-600 shrink-0 overflow-hidden">
-                          {item.type === 'image' && item.fileUrl ? (
+                          {item.type === 'image' && item.file_url ? (
                             <img
-                              src={item.fileUrl}
+                              src={item.file_url}
                               alt={item.title}
+                              loading="lazy"
                               referrerPolicy="no-referrer"
                               className="w-full h-full object-cover"
                             />
@@ -456,7 +484,7 @@ export const PhoneSenderPanel: React.FC<PhoneSenderPanelProps> = ({
                           <p className="text-xs text-slate-500 truncate tabular-nums">
                             {item.type === 'text' || item.type === 'link'
                               ? item.content
-                              : `${formatBytes(item.fileSize)} · ${item.mimeType || 'archivo'}`}
+                              : `${formatBytes(item.file_size)} · ${item.mime_type || 'archivo'}`}
                           </p>
                         </div>
                       </div>

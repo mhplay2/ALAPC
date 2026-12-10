@@ -1,13 +1,5 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import type { User } from 'firebase/auth';
-import {
-  collection,
-  doc,
-  limit,
-  onSnapshot,
-  query,
-  where,
-} from 'firebase/firestore';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import type { User } from '@supabase/supabase-js';
 import {
   ArrowLeft,
   Check,
@@ -27,11 +19,11 @@ import {
 import {
   deleteDropItem,
   type DropItem,
+  fetchPublicChannel,
   formatBytes,
   isValidShareToken,
-  type ShareChannel,
 } from '../lib/drops';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { getSupabaseClient, isSupabaseConfigured } from '../lib/supabase';
 
 interface PCReceiverViewProps {
   token: string;
@@ -58,83 +50,54 @@ export const PCReceiverView: React.FC<PCReceiverViewProps> = ({
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
   const isOwnerAuthenticated = Boolean(
-    currentUser && channelOwnerId && currentUser.uid === channelOwnerId
+    currentUser && channelOwnerId && currentUser.id === channelOwnerId
   );
 
-  // 1. Watch ShareChannel existence & active status
-  useEffect(() => {
-    if (!isValidShareToken(token)) {
+  const loadChannel = useCallback(async () => {
+    if (!isSupabaseConfigured || !isValidShareToken(token)) {
       setChannelState('invalid');
-      return;
-    }
-
-    setChannelState('loading');
-    const channelRef = doc(db, 'shares', token);
-    const unsub = onSnapshot(
-      channelRef,
-      (snap) => {
-        if (!snap.exists()) {
-          setChannelState('invalid');
-          setChannelOwnerId(null);
-          return;
-        }
-        const data = snap.data() as ShareChannel;
-        if (!data.active) {
-          setChannelState('invalid');
-          setChannelOwnerId(null);
-          return;
-        }
-        setChannelOwnerId(data.ownerId);
-        setChannelState('active');
-      },
-      (error) => {
-        handleFirestoreError(error, OperationType.GET, `shares/${token}`);
-      }
-    );
-
-    return unsub;
-  }, [token]);
-
-  // 2. Watch real-time items only when channel is active
-  useEffect(() => {
-    if (channelState !== 'active') {
+      setChannelOwnerId(null);
       setItems([]);
       return;
     }
 
-    const path = `shares/${token}/items`;
-    const q = query(
-      collection(db, 'shares', token, 'items'),
-      where('shareToken', '==', token),
-      limit(50)
-    );
-
-    const unsub = onSnapshot(
-      q,
-      (snapshot) => {
-        const next: DropItem[] = snapshot.docs.map((d) => ({
-          id: d.id,
-          ...(d.data() as Omit<DropItem, 'id'>),
-        }));
-        next.sort((a, b) => {
-          const ta = a.createdAt?.toMillis?.() ?? Date.now();
-          const tb = b.createdAt?.toMillis?.() ?? Date.now();
-          return tb - ta;
-        });
-        setItems(next);
-      },
-      (error) => {
-        // Channel might have just been revoked mid-session
-        if (error instanceof Error && error.message.toLowerCase().includes('permission')) {
-          setChannelState('invalid');
-          return;
-        }
-        handleFirestoreError(error, OperationType.LIST, path);
+    try {
+      const res = await fetchPublicChannel(token);
+      if (!res.active) {
+        setChannelState('invalid');
+        setChannelOwnerId(null);
+        setItems([]);
+        return;
       }
-    );
+      setChannelOwnerId(res.owner_id);
+      setItems(res.items);
+      setChannelState('active');
+    } catch (err) {
+      console.error('Error loading public channel:', err);
+      setChannelState('invalid');
+    }
+  }, [token]);
 
-    return unsub;
-  }, [channelState, token]);
+  useEffect(() => {
+    setChannelState('loading');
+    void loadChannel();
+
+    if (!isSupabaseConfigured || !isValidShareToken(token)) {
+      return;
+    }
+
+    const sb = getSupabaseClient();
+    const channel = sb
+      .channel(`room:${token}`)
+      .on('broadcast', { event: 'sync' }, () => {
+        void loadChannel();
+      })
+      .subscribe();
+
+    return () => {
+      void sb.removeChannel(channel);
+    };
+  }, [loadChannel, token]);
 
   const filteredItems = useMemo(() => {
     if (filter === 'all') return items;
@@ -151,19 +114,19 @@ export const PCReceiverView: React.FC<PCReceiverViewProps> = ({
         setCopiedId((prev) => (prev === item.id ? null : prev));
       }, 2000);
     } catch {
-      // Fallback
+      // Clipboard fallback ignored
     }
   };
 
   const handleDownload = (item: DropItem) => {
-    if (!item.fileUrl) return;
-    const sep = item.fileUrl.includes('?') ? '&' : '?';
-    const downloadUrl = item.fileUrl.startsWith('/api/files/')
-      ? `${item.fileUrl}${sep}download=1&name=${encodeURIComponent(item.fileName || item.title || 'archivo')}`
-      : item.fileUrl;
+    if (!item.file_url) return;
+    const sep = item.file_url.includes('?') ? '&' : '?';
+    const downloadUrl = `${item.file_url}${sep}download=${encodeURIComponent(
+      item.file_name || item.title || 'archivo'
+    )}`;
     const a = document.createElement('a');
     a.href = downloadUrl;
-    a.download = item.fileName || item.title || 'descarga';
+    a.download = item.file_name || item.title || 'descarga';
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -178,14 +141,16 @@ export const PCReceiverView: React.FC<PCReceiverViewProps> = ({
     setDeletingId(item.id);
     try {
       await deleteDropItem(token, item);
+      setItems((prev) => prev.filter((x) => x.id !== item.id));
     } finally {
       setDeletingId(null);
     }
   };
 
   const formatTimestamp = (item: DropItem) => {
-    const date = item.createdAt?.toDate?.();
-    if (!date) return 'Ahora';
+    if (!item.created_at) return 'Ahora';
+    const date = new Date(item.created_at);
+    if (Number.isNaN(date.getTime())) return 'Ahora';
     return new Intl.DateTimeFormat('es-ES', {
       hour: '2-digit',
       minute: '2-digit',
@@ -219,7 +184,7 @@ export const PCReceiverView: React.FC<PCReceiverViewProps> = ({
                 ? 'Sesión de propietario activa'
                 : 'Modo lectura pública sin login'}
             </span>
-            {!currentUser && (
+            {!currentUser && isSupabaseConfigured && (
               <button
                 type="button"
                 onClick={() => void onGoogleLogin()}
@@ -325,11 +290,12 @@ export const PCReceiverView: React.FC<PCReceiverViewProps> = ({
                     className="rounded-2xl bg-white border border-slate-200 overflow-hidden flex flex-col justify-between"
                   >
                     <div>
-                      {item.type === 'image' && item.fileUrl && (
+                      {item.type === 'image' && item.file_url && (
                         <div className="relative aspect-[4/3] bg-slate-100 group overflow-hidden">
                           <img
-                            src={item.fileUrl}
+                            src={item.file_url}
                             alt={item.title}
+                            loading="lazy"
                             referrerPolicy="no-referrer"
                             className="w-full h-full object-cover"
                           />
@@ -364,10 +330,10 @@ export const PCReceiverView: React.FC<PCReceiverViewProps> = ({
 
                         <p className="text-xs text-slate-500 tabular-nums">
                           {formatTimestamp(item)}
-                          {item.fileSize > 0 && (
+                          {item.file_size > 0 && (
                             <>
                               {' '}
-                              · {formatBytes(item.fileSize)}
+                              · {formatBytes(item.file_size)}
                             </>
                           )}
                         </p>
@@ -429,7 +395,7 @@ export const PCReceiverView: React.FC<PCReceiverViewProps> = ({
                         {(item.type === 'image' || item.type === 'file') && (
                           <button
                             type="button"
-                            onClick={() => void handleDownload(item)}
+                            onClick={() => handleDownload(item)}
                             className="min-h-[38px] inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                           >
                             <Download className="w-3.5 h-3.5" />
@@ -457,7 +423,7 @@ export const PCReceiverView: React.FC<PCReceiverViewProps> = ({
         )}
       </main>
 
-      {lightboxItem && lightboxItem.fileUrl && (
+      {lightboxItem && lightboxItem.file_url && (
         <div
           className="fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-xs flex items-center justify-center p-4"
           onClick={() => setLightboxItem(null)}
@@ -471,7 +437,7 @@ export const PCReceiverView: React.FC<PCReceiverViewProps> = ({
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => void handleDownload(lightboxItem)}
+                  onClick={() => handleDownload(lightboxItem)}
                   className="min-h-[40px] inline-flex items-center gap-2 rounded-lg bg-white/10 hover:bg-white/20 px-3.5 py-2 text-xs font-medium text-white cursor-pointer"
                 >
                   <Download className="w-4 h-4" />
@@ -488,7 +454,7 @@ export const PCReceiverView: React.FC<PCReceiverViewProps> = ({
               </div>
             </div>
             <img
-              src={lightboxItem.fileUrl}
+              src={lightboxItem.file_url}
               alt={lightboxItem.title}
               referrerPolicy="no-referrer"
               className="max-h-[82vh] w-auto rounded-xl object-contain"
@@ -533,12 +499,8 @@ export const PCReceiverView: React.FC<PCReceiverViewProps> = ({
               <button
                 type="button"
                 onClick={async () => {
-                  const targetItem = authPromptForDelete;
                   setAuthPromptForDelete(null);
                   await onGoogleLogin();
-                  if (targetItem) {
-                    // Deletion can now be clicked cleanly if uid matches ownerId
-                  }
                 }}
                 className="flex-1 min-h-[44px] rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 cursor-pointer"
               >

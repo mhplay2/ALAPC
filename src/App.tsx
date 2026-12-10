@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import type { User } from '@supabase/supabase-js';
 import { registerSW } from 'virtual:pwa-register';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LoginScreen } from './components/LoginScreen';
@@ -8,8 +8,8 @@ import { PCReceiverView } from './components/PCReceiverView';
 import { PhoneSenderPanel } from './components/PhoneSenderPanel';
 import { ShareTargetReceiver } from './components/ShareTargetReceiver';
 import { ensureUserProfile, isValidShareToken, type UserProfile } from './lib/drops';
-import { auth, googleProvider } from './lib/firebase';
 import { getAllPendingShares, type PendingSharePayload } from './lib/shareDB';
+import { isSupabaseConfigured, supabase } from './lib/supabase';
 
 function extractTokenFromPath(pathname: string): string | null {
   const match = pathname.match(/^\/v\/([^/?#]+)/i);
@@ -22,19 +22,17 @@ export default function App() {
   const [pathname, setPathname] = useState<string>(() => window.location.pathname);
   const [search, setSearch] = useState<string>(() => window.location.search);
 
-  const [authReady, setAuthReady] = useState(false);
+  const [authReady, setAuthReady] = useState(!isSupabaseConfigured);
   const [user, setUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [pendingShares, setPendingShares] = useState<PendingSharePayload[]>([]);
 
-  // Register PWA Service Worker
   useEffect(() => {
     registerSW({ immediate: true });
   }, []);
 
-  // Sync browser history navigation
   useEffect(() => {
     const onPopState = () => {
       setPathname(window.location.pathname);
@@ -44,7 +42,6 @@ export default function App() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  // Check IndexedDB for incoming Web Share Target payloads
   const refreshPendingShares = useCallback(async () => {
     try {
       const items = await getAllPendingShares();
@@ -58,26 +55,52 @@ export default function App() {
     void refreshPendingShares();
   }, [refreshPendingShares, search, pathname]);
 
-  // Auth Readiness Gate + UserProfile sync
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (firebaseUser) => {
-      setUser(firebaseUser);
-      if (firebaseUser) {
+    if (!supabase) {
+      setAuthReady(true);
+      return;
+    }
+
+    let mounted = true;
+
+    const syncUser = async (sbUser: User | null) => {
+      if (!mounted) return;
+      setUser(sbUser);
+      if (sbUser) {
         try {
-          const userProf = await ensureUserProfile(firebaseUser);
-          setProfile(userProf);
+          const prof = await ensureUserProfile(sbUser);
+          if (mounted) {
+            setProfile(prof);
+            setAuthError(null);
+          }
         } catch (err) {
           console.error('Error loading user profile:', err);
-          setAuthError(
-            err instanceof Error ? err.message : 'No se pudo cargar tu perfil.'
-          );
+          if (mounted) {
+            setAuthError(
+              err instanceof Error ? err.message : 'No se pudo cargar tu perfil.'
+            );
+          }
         }
-      } else {
+      } else if (mounted) {
         setProfile(null);
       }
-      setAuthReady(true);
+      if (mounted) {
+        setAuthReady(true);
+      }
+    };
+
+    void supabase.auth.getSession().then(({ data }) => {
+      void syncUser(data.session?.user ?? null);
     });
-    return unsub;
+
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
+      void syncUser(session?.user ?? null);
+    });
+
+    return () => {
+      mounted = false;
+      listener.subscription.unsubscribe();
+    };
   }, []);
 
   const navigate = (to: string) => {
@@ -87,31 +110,49 @@ export default function App() {
   };
 
   const handleGoogleLogin = async () => {
+    if (!supabase) {
+      setAuthError('Configura VITE_SUPABASE_URL y VITE_SUPABASE_ANON_KEY primero.');
+      return;
+    }
+
     setAuthLoading(true);
     setAuthError(null);
     try {
-      await signInWithPopup(auth, googleProvider);
-    } catch (err) {
-      const message =
-        err instanceof Error ? err.message : 'No se pudo iniciar sesión con Google.';
-      if (!message.includes('popup-closed-by-user')) {
-        setAuthError(message);
+      const redirectTo = `${window.location.origin}${window.location.pathname}${window.location.search}`;
+      const { error } = await supabase.auth.signInWithOAuth({
+        provider: 'google',
+        options: {
+          redirectTo,
+          queryParams: {
+            prompt: 'select_account',
+          },
+        },
+      });
+      if (error) {
+        setAuthError(error.message);
+        setAuthLoading(false);
       }
-    } finally {
+    } catch (err) {
+      setAuthError(
+        err instanceof Error ? err.message : 'No se pudo iniciar sesión con Google.'
+      );
       setAuthLoading(false);
     }
   };
 
   const handleSignOut = async () => {
-    await signOut(auth);
+    if (supabase) {
+      await supabase.auth.signOut();
+    }
     setProfile(null);
+    setUser(null);
   };
 
   const pcToken = extractTokenFromPath(pathname);
-  const hasShareQuery = new URLSearchParams(search).get('shared') === '1' || pathname === '/share-target';
+  const hasShareQuery =
+    new URLSearchParams(search).get('shared') === '1' || pathname === '/share-target';
 
   const renderContent = () => {
-    // Pantalla 4: Vista de la PC (/v/:token) — works without login!
     if (pcToken) {
       return (
         <PCReceiverView
@@ -131,7 +172,6 @@ export default function App() {
       );
     }
 
-    // Pantalla 1: Login si no está autenticado
     if (!user || !profile) {
       return (
         <LoginScreen
@@ -144,12 +184,11 @@ export default function App() {
       );
     }
 
-    // Pantalla 3: Recepción / Interceptación del Share Target si hay payloads en IndexedDB
     if (pendingShares.length > 0) {
       return (
         <ShareTargetReceiver
           user={user}
-          shareToken={profile.shareToken}
+          shareToken={profile.share_token}
           pendingShares={pendingShares}
           onComplete={() => {
             setPendingShares([]);
@@ -157,19 +196,18 @@ export default function App() {
           }}
           onOpenPCView={() => {
             setPendingShares([]);
-            navigate(`/v/${profile.shareToken}`);
+            navigate(`/v/${profile.share_token}`);
           }}
         />
       );
     }
 
-    // Pantalla 2: Panel del Teléfono (Emisor)
     return (
       <PhoneSenderPanel
         user={user}
         profile={profile}
         onTokenRegenerated={(newToken) =>
-          setProfile((prev) => (prev ? { ...prev, shareToken: newToken } : prev))
+          setProfile((prev) => (prev ? { ...prev, share_token: newToken } : prev))
         }
         onOpenPCView={(tok) => navigate(`/v/${tok}`)}
         onSignOut={handleSignOut}
